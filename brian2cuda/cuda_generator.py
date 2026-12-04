@@ -15,10 +15,31 @@ from brian2.core.variables import ArrayVariable
 from brian2.codegen.generators.cpp_generator import c_data_type
 from brian2.codegen.generators.base import CodeGenerator
 from brian2.devices import get_device
-from brian2cuda.utils.gputools import get_cuda_runtime_version
+
+from brian2cuda.utils.hip_backend import is_hip_backend
 
 
 __all__ = ['CUDACodeGenerator', 'CUDAAtomicsCodeGenerator', 'c_data_type']
+
+
+def _get_runtime_version():
+    """Get CUDA or HIP runtime version."""
+    if is_hip_backend():
+        # For HIP, return a high version number that enables all features
+        return 12.0  # Equivalent to recent CUDA
+    else:
+        from brian2cuda.utils.gputools import get_cuda_runtime_version
+        return get_cuda_runtime_version()
+
+
+# Function code selects its device branch with this condition. hipcc never
+# defines __CUDA_ARCH__; its device pass defines __HIP_DEVICE_COMPILE__.
+_CUDA_DEVICE_PASS = '(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ > 0))'
+
+
+def _hip_device_pass(code):
+    return code.replace(_CUDA_DEVICE_PASS,
+                        _CUDA_DEVICE_PASS + ' || defined(__HIP_DEVICE_COMPILE__)')
 
 
 logger = get_logger(__name__)
@@ -36,7 +57,7 @@ def _generate_atomic_support_code():
                  ('float', 'int', 'int'),
                  ('double', 'unsigned long long int', 'longlong')]
 
-    cuda_runtime_version = get_cuda_runtime_version()
+    cuda_runtime_version = _get_runtime_version()
 
     # Note: There are atomic functions that are supported only for compute capability >=
     # 3.5. We don't check for those as we require at least 3.5. If we ever support
@@ -673,6 +694,11 @@ class CUDACodeGenerator(CodeGenerator):
                     '''.format(name=ns_key))
             support_code.append(deindent(funccode.get('support_code', '')))
             hash_defines.append(deindent(funccode.get('hashdefine_code', '')))
+
+        if is_hip_backend():
+            support_code = [_hip_device_pass(code) for code in support_code]
+            hash_defines = [_hip_device_pass(code) for code in hash_defines]
+            kernel_lines = [_hip_device_pass(code) for code in kernel_lines]
 
         dep_hash_defines = []
         dep_pointers = []
