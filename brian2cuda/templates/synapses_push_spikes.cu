@@ -147,7 +147,7 @@ __global__ void _before_run_kernel_{{codeobj_name}}(
             tid,
             _num_threads,
             _num_blocks,
-            0,
+            _dt,
             _source_N,
             _syn_N,
             num_delays,
@@ -176,6 +176,9 @@ __global__ void _before_run_kernel_{{codeobj_name}}(
     const auto start_timer = std::chrono::high_resolution_clock::now();
     const double to_MB = 1.0 / (1024.0 * 1024.0);
     static bool first_run = true;
+    // dt and delay (in time steps) of the previous run, to detect dt changes
+    static double previous_dt = -1.0;
+    static int previous_max_delay = 0;
 
     CUDA_CHECK_MEMORY();
     size_t used_device_memory_start = used_device_memory;
@@ -395,6 +398,26 @@ __global__ void _before_run_kernel_{{codeobj_name}}(
     }
     int num_delays = max_delay;
     int num_queues = max_delay + 1;  // we also need a current step
+
+    // In no_or_const_delay_mode (and for scalar delays), spikes waiting to be
+    // delivered are stored as circular eventspaces with one entry per time
+    // step. These can't be re-sorted when dt changes, so we refuse to run
+    // instead of silently delivering spikes at wrong times (issue #136).
+    bool dt_changed = (!first_run && previous_dt > 0 &&
+                       fabs(dt - previous_dt) > 1e-12 * fmax(fabs(dt), fabs(previous_dt)));
+    {% if not no_or_const_delay_mode %}
+    if (dt_changed && (max_delay == min_delay) && previous_max_delay > 0)
+    {% else %}
+    if (dt_changed && previous_max_delay > 0)
+    {% endif %}
+    {
+        B2C_LOG_ERROR("Changing dt between runs is not supported in Brian2CUDA "
+                      "for Synapses with a scalar non-zero delay "
+                      "({{owner.name}}). See brian2cuda issue #136.\n");
+        exit(EXIT_FAILURE);
+    }
+    previous_dt = dt;
+    previous_max_delay = max_delay;
 
     {% if no_or_const_delay_mode %}
     {{owner.name}}_delay = max_delay;
