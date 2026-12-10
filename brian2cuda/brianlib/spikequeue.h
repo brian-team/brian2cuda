@@ -53,11 +53,12 @@ public:
     int num_blocks;
     int neuron_N; // number of neurons in source of SynapticPathway
     int syn_N;
+    double dt;  // time step the queue contents are currently sorted for
 
     // When we have 0 synapses, prepare() is not called in
     // before_run_synapses_push_spikes and for destroy() to still work,
     // synapses_queue needs to be a null pointer
-    __device__ CudaSpikeQueue(): synapses_queue(0), semaphore(0), num_queues(0) {};
+    __device__ CudaSpikeQueue(): synapses_queue(0), semaphore(0), num_queues(0), current_offset(0), dt(0.0) {};
 
     //Since we can't have a destructor, we need to call this function manually
     __device__ void destroy()
@@ -99,9 +100,33 @@ public:
         int old_num_queues = num_queues;
         int required_num_queues = _num_delays + 1;
         cuda_vector** old_synapses_queue = synapses_queue;
-        bool require_new_queues = (required_num_queues > old_num_queues);
         int old_current_offset = current_offset;
+        double old_dt = dt;
         bool initialize_semaphores = (!semaphore);
+
+        // If dt changed between runs, spikes already in the queues were
+        // sorted into slots of the old dt. They have to be re-sorted into
+        // slots of the new dt (same logic as CSpikeQueue::prepare in Brian's
+        // cspikequeue.cpp), see brian2cuda issue #136.
+        bool dt_changed = (old_num_queues > 0 && old_dt > 0.0 &&
+                           fabs(_dt - old_dt) > 1e-12 * fmax(fabs(_dt), fabs(old_dt)));
+        if (dt_changed)
+        {
+            // advance() runs at the start of each time step, before spikes
+            // are delivered. So after a run, the slot at current_offset was
+            // already delivered in the last time step, and old slot i >= 1 is
+            // due (i - 1) old time steps after the first step of the next run.
+            // The last old slot must still fit into the new queue structure.
+            int max_new_slot = 1 + (int)((old_num_queues - 2) * old_dt / _dt + 0.5);
+            if (max_new_slot + 1 > required_num_queues)
+                required_num_queues = max_new_slot + 1;
+        }
+        bool require_new_queues = dt_changed || (required_num_queues > old_num_queues);
+
+        // All threads must have read the old state before thread 0 overwrites
+        // the class attributes below (otherwise warps that read late could
+        // see the already updated values).
+        __syncthreads();
 
         if (tid == 0)
         {
@@ -137,6 +162,7 @@ public:
             neuron_N = _neuron_N;
             syn_N = _syn_N;
             num_delays = _num_delays;
+            dt = _dt;
             // we only add queues, but never remove queues (because we could
             // loose spikes in the queues)
             if (require_new_queues)
@@ -177,7 +203,7 @@ public:
             // copy old queues over to new queue array
             for (int i = tid; i < required_num_queues; i += num_threads)
             {
-                if (i < old_num_queues)
+                if (i < old_num_queues && !dt_changed)
                 {
                     // copy the old queues to the new array, such that the
                     // offset is reset back to the start (current_offset is set
@@ -195,6 +221,47 @@ public:
                                 sizeof(cuda_vector)*num_blocks);
                     }
                 }
+            }
+            __syncthreads();
+
+            if (dt_changed)
+            {
+                // Re-sort spikes from the old queues into the new ones. Each
+                // thread handles whole cudaVectors (one per post block), so no
+                // two threads write into the same cudaVector.
+                for (int b = tid; b < num_blocks; b += num_threads)
+                {
+                    // i = 0 was already delivered in the last time step of the
+                    // previous run (see comment above), so start at i = 1
+                    for (int i = 1; i < old_num_queues; i++)
+                    {
+                        int old_i = (i + old_current_offset) % old_num_queues;
+                        int new_i = 1 + (int)((i - 1) * old_dt / _dt + 0.5);
+                        cuda_vector& src = old_synapses_queue[old_i][b];
+                        cuda_vector& dst = synapses_queue[new_i][b];
+                        int n = src.size();
+                        if (n == 0)
+                            continue;
+                        int start = dst.increaseSizeBy(n);
+                        for (int k = 0; k < n; k++)
+                            dst.update(start + k, src.at(k));
+                    }
+                }
+                __syncthreads();
+
+                // free the old cudaVectors (their content was copied)
+                for (int i = tid; i < old_num_queues; i += num_threads)
+                {
+                    delete [] old_synapses_queue[i];
+                }
+            }
+            __syncthreads();
+
+            // the old pointer array is not used anymore (its cudaVector
+            // pointers were either moved over or freed above)
+            if (tid == 0 && old_synapses_queue)
+            {
+                delete [] old_synapses_queue;
             }
         }
 
