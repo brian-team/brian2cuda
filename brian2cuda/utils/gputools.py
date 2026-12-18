@@ -422,15 +422,15 @@ def _get_available_gpus():
             assert int(gpu_id) == i
             all_gpu_list.append(gpu_name)
 
-    visible_gpu_list = all_gpu_list
-    if "CUDA_VISIBLE_DEVICES" in os.environ:
-        visible_gpu_list = []
-        cuda_visible_devices = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
-        for id_str in cuda_visible_devices:
-            gpu_id = int(id_str)
-            visible_gpu_list.append(all_gpu_list[gpu_id])
+    return _get_visible_gpu_list(all_gpu_list)
 
-    return visible_gpu_list
+
+def _get_visible_gpu_list(all_gpus):
+    """Return nvidia-smi results in CUDA_VISIBLE_DEVICES order."""
+    if "CUDA_VISIBLE_DEVICES" not in os.environ:
+        return all_gpus
+    cuda_visible_devices = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
+    return [all_gpus[int(gpu_id)] for gpu_id in cuda_visible_devices]
 
 
 def get_compute_capability(gpu_id):
@@ -441,8 +441,9 @@ def get_compute_capability(gpu_id):
     # (couldn't find the required driver version, sometime around CUDA toolkit 11.6)
     command = "nvidia-smi --query-gpu=compute_cap --format=csv,noheader"
     try:
-        compute_capability_list = _run_command_with_output(command).split("\n")
-        compute_capability = float(compute_capability_list[gpu_id])
+        compute_capability_list = _run_command_with_output(command).splitlines()
+        visible_capabilities = _get_visible_gpu_list(compute_capability_list)
+        compute_capability = float(visible_capabilities[gpu_id])
     except RuntimeError as error:
         logger.debug(f"`{command} failed with RuntimeError: {error}")
         # Use `deviceQuery` for systems with older driver versions
