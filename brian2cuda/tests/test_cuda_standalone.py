@@ -27,6 +27,36 @@ def test_codegen_and_compile():
     device.build(compile=True, run=False)
 
 
+@pytest.mark.compilation_only
+@pytest.mark.cuda_standalone
+def test_binomial_codegen_and_compile():
+    prefs.devices.cuda_standalone.cuda_backend.detect_gpus = False
+    prefs.devices.cuda_standalone.cuda_backend.gpu_id = 0
+    prefs.devices.cuda_standalone.cuda_backend.compute_capability = 7.5
+
+    bf_approx = BinomialFunction(100, 0.1, approximate=True)
+    bf_exact = BinomialFunction(100, 0.1, approximate=False)
+
+    G = NeuronGroup(10, 'dv/dt = (bf_approx() + bf_exact())/ms : 1')
+    P = PoissonInput(G, 'v', 100, 10*Hz, weight=0.1)
+    run(1*ms)
+    device.build(compile=True, run=False)
+
+
+def test_binomial_cuda_headers():
+    from brian2.codegen.codeobject import _gather_compiler_kwds
+    from brian2cuda.codeobject import (
+        CUDAStandaloneAtomicsCodeObject,
+        CUDAStandaloneCodeObject,
+    )
+
+    for approximate in (True, False):
+        bf = BinomialFunction(100, 0.1, approximate=approximate)
+        for codeobj_cls in (CUDAStandaloneCodeObject, CUDAStandaloneAtomicsCodeObject):
+            kwds = _gather_compiler_kwds(bf, codeobj_cls)
+            assert kwds['headers'] == ['<curand_kernel.h>', '"rand.h"']
+
+
 @pytest.mark.cuda_standalone
 @pytest.mark.standalone_only
 def test_cuda_standalone():
