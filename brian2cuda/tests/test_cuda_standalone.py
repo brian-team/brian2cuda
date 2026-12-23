@@ -27,6 +27,81 @@ def test_codegen_and_compile():
     device.build(compile=True, run=False)
 
 
+@pytest.mark.parametrize(
+    'flag,compiler,expected_year',
+    [
+        ('-std=c++98', 'gcc', 1998),
+        ('-std=c++03', 'gcc', 2003),
+        ('-std=c++0x', 'gcc', 2011),
+        ('-std=c++11', 'gcc', 2011),
+        ('-std=gnu++14', 'gcc', 2014),
+        ('-std=c++1y', 'gcc', 2014),
+        ('-std=c++17', 'gcc', 2017),
+        ('-std=gnu++17', 'gcc', 2017),
+        ('-std=c++1z', 'gcc', 2017),
+        ('-std=c++20', 'gcc', 2020),
+        ('-std=gnu++20', 'gcc', 2020),
+        ('-std=c++2a', 'gcc', 2020),
+        ('-std=c++23', 'gcc', 2023),
+        ('-std=c++26', 'gcc', 2026),
+        ('-std=c11', 'gcc', None),
+        ('-std=c++invalid', 'gcc', None),
+        ('/std:c++14', 'msvc', 2014),
+        ('/std:c++17', 'msvc', 2017),
+        ('/STD:C++20', 'msvc', 2020),
+        ('/std:c++23preview', 'msvc', 2023),
+        ('/std:c++latest', 'msvc', float('inf')),
+        ('/std:c17', 'msvc', None),
+        ('/std:c++bad', 'msvc', None),
+    ],
+)
+def test_parse_cpp_std_year(flag, compiler, expected_year):
+    from brian2cuda.device import _parse_cpp_std_year
+
+    assert _parse_cpp_std_year(flag, compiler) == expected_year
+
+
+def test_normalize_host_cpp_std_flags():
+    from brian2cuda.device import (
+        CUDA_CPP_STD,
+        CUDA_CPP_STD_MSVC,
+        _normalize_host_cpp_std_flags,
+    )
+
+    # Newer or equal standards are preserved without warning
+    for flag in ('-std=c++17', '-std=gnu++17', '-std=c++20', '-std=gnu++20', '-std=c++23', '-std=c++2a'):
+        with catch_logs() as logs:
+            res = _normalize_host_cpp_std_flags(['-O3', flag], 'gcc', CUDA_CPP_STD)
+        assert res == ['-O3', flag]
+        assert not [m for m in logs if m[0] == 'WARNING']
+
+    # Older or invalid standards (including c++98) are overridden with warning
+    for flag in ('-std=c++98', '-std=c++03', '-std=c++11', '-std=gnu++14', '-std=c11', '-std=c++foo'):
+        with catch_logs() as logs:
+            res = _normalize_host_cpp_std_flags(['-O3', flag], 'gcc', CUDA_CPP_STD)
+        assert res == ['-O3', CUDA_CPP_STD]
+        assert any('Overriding host compiler flag' in m[2] for m in logs)
+
+    # MSVC: newer/latest standards preserved, older/invalid overridden
+    for flag in ('/std:c++17', '/std:c++20', '/std:c++23preview', '/std:c++latest'):
+        with catch_logs() as logs:
+            res = _normalize_host_cpp_std_flags(['/O2', flag], 'msvc', CUDA_CPP_STD_MSVC)
+        assert res == ['/O2', flag]
+        assert not [m for m in logs if m[0] == 'WARNING']
+
+    for flag in ('/std:c++14', '/std:c17', '/std:c++invalid'):
+        with catch_logs() as logs:
+            res = _normalize_host_cpp_std_flags(['/O2', flag], 'msvc', CUDA_CPP_STD_MSVC)
+        assert res == ['/O2', CUDA_CPP_STD_MSVC]
+        assert any('Overriding host compiler flag' in m[2] for m in logs)
+
+    # No std flag leaves flags unchanged
+    with catch_logs() as logs:
+        res = _normalize_host_cpp_std_flags(['-O3', '-ffast-math'], 'gcc', CUDA_CPP_STD)
+    assert res == ['-O3', '-ffast-math']
+    assert not [m for m in logs if m[0] == 'WARNING']
+
+
 @pytest.mark.cuda_standalone
 @pytest.mark.standalone_only
 def test_cuda_standalone():

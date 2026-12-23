@@ -55,6 +55,89 @@ logger = get_logger(__name__)
 
 CUDA_CPP_STD = '-std=c++17'
 CUDA_CPP_STD_MSVC = '/std:c++17'
+CUDA_MIN_CPP_STD_YEAR = 2017
+
+_CPP_STD_DRAFT_YEARS = {
+    '0x': 2011,
+    '1y': 2014,
+    '1z': 2017,
+    '2a': 2020,
+    '2b': 2023,
+    '2c': 2026,
+}
+_GCC_CPP_STD_RE = re.compile(r'^(?:c|gnu)\+\+(0x|1y|1z|2a|2b|2c|\d{2})$')
+_MSVC_CPP_STD_RE = re.compile(r'^c\+\+(?:(latest)|(\d{2})(?:preview)?)$')
+
+
+def _parse_cpp_std_year(flag, cpp_compiler):
+    """
+    Parse a host compiler C++ standard flag into a 4-digit year integer.
+
+    Returns ``None`` if the flag is not a recognized C++ standard flag for
+    ``cpp_compiler``. ``/std:c++latest`` returns ``float('inf')``.
+    """
+    flag_lower = flag.lower()
+    if cpp_compiler == 'msvc':
+        if not flag_lower.startswith('/std:'):
+            return None
+        value = flag_lower[len('/std:'):]
+        match = _MSVC_CPP_STD_RE.match(value)
+        if not match:
+            return None
+        if match.group(1) == 'latest':
+            return float('inf')
+        year_two_digit = int(match.group(2))
+    else:
+        if not flag_lower.startswith('-std='):
+            return None
+        value = flag_lower[len('-std='):]
+        match = _GCC_CPP_STD_RE.match(value)
+        if not match:
+            return None
+        token = match.group(1)
+        if token in _CPP_STD_DRAFT_YEARS:
+            return _CPP_STD_DRAFT_YEARS[token]
+        year_two_digit = int(token)
+
+    return (1900 + year_two_digit) if year_two_digit >= 90 else (2000 + year_two_digit)
+
+
+def _normalize_host_cpp_std_flags(cpp_compiler_flags, cpp_compiler, host_cpp_std):
+    """
+    Ensure any host C++ standard flag is at least ``host_cpp_std`` (C++17).
+
+    Flags specifying a newer or equal C++ standard (e.g. ``-std=c++20``,
+    ``-std=gnu++20``, ``/std:c++20``, ``/std:c++latest``) are preserved;
+    older or unrecognized ``-std=``/``/std:`` flags are replaced with
+    ``host_cpp_std`` with a warning.
+    """
+    prefix = '/std:' if cpp_compiler == 'msvc' else '-std='
+    min_year = _parse_cpp_std_year(host_cpp_std, cpp_compiler)
+    if min_year is None:
+        min_year = CUDA_MIN_CPP_STD_YEAR
+
+    def _is_std_flag(flag):
+        return flag.lower().startswith(prefix)
+
+    def _should_override(flag):
+        parsed_year = _parse_cpp_std_year(flag, cpp_compiler)
+        return parsed_year is None or parsed_year < min_year
+
+    overridden = [
+        flag for flag in cpp_compiler_flags
+        if _is_std_flag(flag) and _should_override(flag)
+    ]
+    if overridden:
+        logger.warn(
+            f"brian2cuda requires at least {host_cpp_std} for CUDA compilation. "
+            f"Overriding host compiler flag(s) {overridden!r} from Brian 2 "
+            f"preferences with {host_cpp_std!r}."
+        )
+        return [
+            host_cpp_std if (_is_std_flag(arg) and _should_override(arg)) else arg
+            for arg in cpp_compiler_flags
+        ]
+    return list(cpp_compiler_flags)
 
 
 class CUDAWriter(CPPWriter):
@@ -1284,28 +1367,12 @@ class CUDAStandaloneDevice(CPPStandaloneDevice):
         linker_flags_str = ' '.join(cpp_linker_flags)
         if cpp_compiler == 'msvc':
             host_cpp_std = CUDA_CPP_STD_MSVC
-            std_prefixes = ('/std:',)
         else:
             host_cpp_std = cuda_cpp_std
-            std_prefixes = ('-std=',)
 
-        def _is_std_flag(flag):
-            flag_lower = flag.lower()
-            return any(flag_lower.startswith(prefix) for prefix in std_prefixes)
-
-        std_flags = [flag for flag in cpp_compiler_flags if _is_std_flag(flag)]
-        if std_flags:
-            overridden = [flag for flag in std_flags if flag != host_cpp_std]
-            if overridden:
-                logger.warn(
-                    f"brian2cuda requires {host_cpp_std} for CUDA compilation. "
-                    f"Overriding host compiler flag(s) {overridden!r} from Brian 2 "
-                    f"preferences with {host_cpp_std!r}."
-                )
-            cpp_compiler_flags = [
-                host_cpp_std if _is_std_flag(arg) else arg
-                for arg in cpp_compiler_flags
-            ]
+        cpp_compiler_flags = _normalize_host_cpp_std_flags(
+            cpp_compiler_flags, cpp_compiler, host_cpp_std
+        )
 
         if cpp_compiler == 'msvc':
             source_files = sorted(writer.source_files)
